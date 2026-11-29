@@ -16,9 +16,9 @@ WORKDIR /app
 ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1
 # 容器内监听端口，需与云托管「服务配置 - 端口」保持一致
-ENV PORT=3000
+ENV PORT=80
 ENV HOSTNAME=0.0.0.0
 COPY --from=builder /app/.next/standalone ./
 COPY --from=builder /app/.next/static ./.next/static
-EXPOSE 3000
+EXPOSE 80
 CMD ["node", "server.js"]
