@@ -2,19 +2,28 @@ import { NextResponse } from 'next/server';
 import { hasAmapKey } from '@/lib/amap/client';
 import { buildPlans, buildTaxiPlan } from '@/lib/plan/buildPlans';
 import { analyzeRoute, PlanError } from '@/lib/plan/analyze';
-import { recommendPlan, scorePlans } from '@/lib/plan/recommend';
-import type { GeoPoint, PlanResult, Preference, TravelMode } from '@/lib/types';
+import { applyConstraints, assignBadges, recommendPlan, scorePlans } from '@/lib/plan/recommend';
+import { DEFAULT_CONSTRAINTS, TRANSFER_UNLIMITED } from '@/lib/config/cities';
+import type {
+  GeoPoint,
+  PlanConstraints,
+  PlanResult,
+  Preference,
+  TaxiStrategy,
+  TravelMode,
+} from '@/lib/types';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 const DISCLAIMERS = [
   '打车费用按城市计价规则估算，受路况、时段与平台计价影响，仅供参考。',
-  '地铁耗时与票价以高德返回结果为准；缺失时按里程规则估算并标注。',
+  '地铁/公交耗时与票价以高德返回结果为准；缺失时按里程规则估算并标注。',
   '地铁运营时刻、限流与临时调整请以官方公告为准。',
 ];
 
 const PREFERENCES: Preference[] = ['time', 'money', 'balance'];
+const TAXI_STRATEGIES: TaxiStrategy[] = ['none', 'one', 'any'];
 
 function parsePoint(input: unknown): GeoPoint | null {
   if (!input || typeof input !== 'object') return null;
@@ -30,6 +39,24 @@ function parsePoint(input: unknown): GeoPoint | null {
     address: typeof p.address === 'string' ? p.address : undefined,
     adcode: typeof p.adcode === 'string' ? p.adcode : undefined,
     cityName: typeof p.cityName === 'string' ? p.cityName : undefined,
+  };
+}
+
+function parseConstraints(input: unknown): PlanConstraints {
+  const raw = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
+  const transfers = Number(raw.maxTransfers);
+  const walk = Number(raw.maxWalkM);
+  const budget = Number(raw.maxBudget);
+  const strategy = TAXI_STRATEGIES.includes(raw.taxiStrategy as TaxiStrategy)
+    ? (raw.taxiStrategy as TaxiStrategy)
+    : DEFAULT_CONSTRAINTS.taxiStrategy;
+
+  return {
+    maxTransfers: [0, 1].includes(transfers) ? transfers : TRANSFER_UNLIMITED,
+    allowBus: raw.allowBus === true,
+    maxWalkM: [500, 1000].includes(walk) ? walk : 0,
+    taxiStrategy: strategy,
+    maxBudget: Number.isFinite(budget) && budget > 0 ? Math.round(budget) : null,
   };
 }
 
@@ -49,6 +76,7 @@ export async function POST(req: Request) {
     : 'balance';
   const travelMode: TravelMode = raw?.travelMode === 'taxi' ? 'taxi' : 'transit';
   const passengers = Math.min(4, Math.max(1, Math.round(Number(raw?.passengers) || 1)));
+  const constraints = parseConstraints(raw?.constraints);
 
   if (!origin || !destination) {
     return NextResponse.json(
@@ -77,20 +105,24 @@ export async function POST(req: Request) {
   }
 
   try {
-    const analysis = await analyzeRoute(origin, destination, travelMode, passengers);
+    const analysis = await analyzeRoute(origin, destination, travelMode, passengers, constraints);
     const taxiPlan = buildTaxiPlan(analysis);
 
     let plans;
     let recommendation;
+    let constraintNotice: string | undefined;
+
     if (travelMode === 'taxi') {
-      plans = scorePlans(taxiPlan ? [taxiPlan] : [], preference);
+      plans = assignBadges(scorePlans(taxiPlan ? [taxiPlan] : [], preference));
       recommendation = recommendPlan(plans, preference);
     } else {
       // 公共交通模式下把「全程打车」也作为候选参与评分，
       // 这样「省时优先」时它会自然胜出，而不是被硬塞进地铁方案里。
       const combined = buildPlans(analysis);
       const candidates = taxiPlan && taxiPlan.feasible ? [...combined, taxiPlan] : combined;
-      plans = scorePlans(candidates, preference);
+      const filtered = applyConstraints(candidates, constraints);
+      constraintNotice = filtered.relaxed ?? undefined;
+      plans = assignBadges(scorePlans(filtered.plans, preference));
       recommendation = recommendPlan(plans, preference, taxiPlan);
     }
 
@@ -103,6 +135,7 @@ export async function POST(req: Request) {
       origin,
       destination,
       preference,
+      constraints,
       hasMetro: analysis.hasMetro,
       routeSummary: analysis.routeSummary,
       metroStops: analysis.metroStops,
@@ -111,6 +144,7 @@ export async function POST(req: Request) {
       recommendation,
       notice: analysis.notice,
       warning: analysis.warning,
+      constraintNotice,
       disclaimers:
         passengers > 1
           ? [...DISCLAIMERS, `打车费已按 ${passengers} 人分摊，方案金额均为人均。`]

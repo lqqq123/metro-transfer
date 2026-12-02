@@ -1,7 +1,7 @@
-import { NATIONAL_DEFAULT } from '@/lib/config/cities';
+import { BUS_FARE, NATIONAL_DEFAULT } from '@/lib/config/cities';
 import { estimateMetroFare } from '@/lib/fare/metroFare';
 import { parseAmapLocation } from '@/lib/geo/distance';
-import type { MetroLeg, MetroStop } from '@/lib/types';
+import type { ItineraryLeg, MetroLeg, MetroStop } from '@/lib/types';
 
 interface AmapStop {
   name: string;
@@ -50,37 +50,53 @@ function normalize<T>(value: T | unknown[] | undefined | null): T | null {
 }
 
 const getBus = (seg: AmapSegment) => normalize<AmapBus>(seg.bus);
-const getWalking = (seg: AmapSegment) => normalize<{ distance: string; duration: string }>(seg.walking);
+const getWalking = (seg: AmapSegment) =>
+  normalize<{ distance: string; duration: string }>(seg.walking);
 const isMetroLine = (line: AmapBusline) => (line.type || '').includes('地铁');
 
-/** 整条方案是否「从地铁站开始、全程只坐地铁 + 步行」 */
-function isPureMetroRoute(transit: AmapTransit): boolean {
-  const segments = transit.segments || [];
-  const lines = segments
-    .map((seg) => getBus(seg)?.buslines || [])
-    .flat()
-    .filter(Boolean);
-
-  if (!lines.some(isMetroLine)) return false;
-  // 存在非地铁公交段 -> 不是纯地铁方案（例如地铁后接公交车）
-  if (lines.some((l) => !isMetroLine(l))) return false;
-
-  // 第一个地铁段之前只能是步行，保证「打车接驳」的假设成立
-  const firstMetroIdx = segments.findIndex((seg) =>
-    (getBus(seg)?.buslines || []).some(isMetroLine),
-  );
-  return segments
-    .slice(0, firstMetroIdx)
-    .every((seg) => Boolean(getWalking(seg)));
+/** 每段取第一条线路作为实际乘坐线路（高德把备选线路并列在同段里） */
+function segmentLine(seg: AmapSegment): AmapBusline | null {
+  return (getBus(seg)?.buslines || [])[0] ?? null;
 }
 
-/** 从公交换乘方案里挑选「纯地铁且耗时最短」的一条 */
-export function pickBestTransitRoute(json: Record<string, unknown>): AmapTransit | null {
+/** 所有「乘坐」段（含地铁与公交），用于统计换乘次数 */
+function ridingSegments(transit: AmapTransit): { index: number; line: AmapBusline }[] {
+  const result: { index: number; line: AmapBusline }[] = [];
+  (transit.segments || []).forEach((seg, index) => {
+    const line = segmentLine(seg);
+    if (line) result.push({ index, line });
+  });
+  return result;
+}
+
+/** 是否只坐地铁（不含任何公交段） */
+function isPureMetroRoute(transit: AmapTransit): boolean {
+  const rides = ridingSegments(transit);
+  if (rides.length === 0) return false;
+  if (!rides.some((r) => isMetroLine(r.line))) return false;
+  if (rides.some((r) => !isMetroLine(r.line))) return false;
+  return true;
+}
+
+/**
+ * 从公交换乘方案里挑选一条可用路线。
+ * allowBus=false 时只接受纯地铁方案；true 时允许地铁 + 公交组合。
+ * 多条候选时取总耗时最短的一条。
+ */
+export function pickTransitRoute(
+  json: Record<string, unknown>,
+  opts: { allowBus: boolean },
+): AmapTransit | null {
   const route = json.route as { transits?: AmapTransit[] } | undefined;
   const transits = route?.transits;
   if (!Array.isArray(transits) || transits.length === 0) return null;
 
-  const candidates = transits.filter(isPureMetroRoute);
+  const candidates = transits.filter((t) => {
+    const rides = ridingSegments(t);
+    if (!rides.some((r) => isMetroLine(r.line))) return false;
+    if (!opts.allowBus) return isPureMetroRoute(t);
+    return true;
+  });
   if (candidates.length === 0) return null;
 
   return candidates.reduce((best, cur) =>
@@ -88,7 +104,7 @@ export function pickBestTransitRoute(json: Record<string, unknown>): AmapTransit
   );
 }
 
-/** 提取地铁路线中的站点序列（跨换乘拼接、去重、标记换乘站） */
+/** 提取地铁路线中的站点序列（跨换乘拼接、去重、标记换乘站，公交站不入列表） */
 export function extractMetroStops(transit: AmapTransit): MetroStop[] {
   const stops: MetroStop[] = [];
   const pushStop = (name: string, location: string, lineName: string) => {
@@ -120,31 +136,40 @@ export function extractMetroStops(transit: AmapTransit): MetroStop[] {
   return stops;
 }
 
-/**
- * 计算「从第一个地铁站上车到终点」的地铁段指标。
- * 排除起点到地铁站的步行，保留地铁段 + 换乘步行 + 终点步行。
- */
-export function buildMetroLegFromTransit(
-  transit: AmapTransit,
-  fareRule: Pick<typeof NATIONAL_DEFAULT, 'metroTiers' | 'metroExtra'> = NATIONAL_DEFAULT,
-): MetroLeg {
-  const segments = transit.segments || [];
-  const firstMetroIdx = segments.findIndex((seg) =>
-    (getBus(seg)?.buslines || []).some(isMetroLine),
-  );
+/** 第一个「乘坐」段（地铁或公交）的下标 */
+export function firstBoardingIndex(transit: AmapTransit): number {
+  const rides = ridingSegments(transit);
+  return rides.length > 0 ? rides[0].index : 0;
+}
 
-  const metroLines: AmapBusline[] = [];
+/**
+ * 计算从某个接驳站上车到终点的公共交通段指标（可含公交）。
+ * startIndex 之前的步行（走到上车点）不计入，因为那部分由打车/初始步行替代。
+ */
+export function buildTransitLeg(
+  transit: AmapTransit,
+  options: {
+    startIndex: number;
+    useApiCost: boolean;
+    fareRule?: Pick<typeof NATIONAL_DEFAULT, 'metroTiers' | 'metroExtra'>;
+  },
+): MetroLeg {
+  const { startIndex, useApiCost, fareRule = NATIONAL_DEFAULT } = options;
+  const segments = transit.segments || [];
+
+  const lines: AmapBusline[] = [];
   let durationSec = 0;
   let walkingM = 0;
   let distanceM = 0;
+  let busDistanceM = 0;
   let stopCount = 0;
+  let busCount = 0;
 
   segments.forEach((seg, idx) => {
-    if (idx < firstMetroIdx) return;
+    if (idx < startIndex) return;
 
-    // 高德每个 segment 同时带 walking 和 bus：第一段的 walking 是「走到上车点」，
-    // 属于打车要替代的部分，不能计入地铁段；之后的 walking 是换乘/出站步行，要算。
-    if (idx > firstMetroIdx) {
+    // 首段的 walking 是「走到上车点」，属于被替代的部分，不计入
+    if (idx > startIndex) {
       const walking = getWalking(seg);
       if (walking) {
         durationSec += Number(walking.duration) || 0;
@@ -152,31 +177,91 @@ export function buildMetroLegFromTransit(
       }
     }
 
-    const metroLine = (getBus(seg)?.buslines || []).find(isMetroLine);
-    if (!metroLine) return;
-    metroLines.push(metroLine);
-    durationSec += Number(metroLine.duration) || 0;
-    distanceM += Number(metroLine.distance) || 0;
-    stopCount += (Number(metroLine.via_num) || 0) + 1;
+    const line = segmentLine(seg);
+    if (!line) return;
+    lines.push(line);
+    durationSec += Number(line.duration) || 0;
+    distanceM += Number(line.distance) || 0;
+    stopCount += (Number(line.via_num) || 0) + 1;
+    if (!isMetroLine(line)) {
+      busCount += 1;
+      busDistanceM += Number(line.distance) || 0;
+    }
   });
 
   const distanceKm = distanceM / 1000;
+  const metroKm = Math.max(0, (distanceM - busDistanceM) / 1000);
   const apiCost = Number(transit.cost) || 0;
-  const cost = apiCost > 0 ? apiCost : estimateMetroFare(distanceKm, fareRule);
-
-  const lineNames = Array.from(new Set(metroLines.map((l) => l.name)));
-  const lineSummary = lineNames.join(' → 换乘 ');
+  const cost =
+    useApiCost && apiCost > 0
+      ? apiCost
+      : estimateMetroFare(metroKm, fareRule) + busCount * BUS_FARE;
 
   return {
     durationMin: Math.round(durationSec / 60),
     cost: Math.round(cost * 10) / 10,
-    transferCount: Math.max(0, metroLines.length - 1),
+    transferCount: Math.max(0, lines.length - 1),
     walkingM: Math.round(walkingM),
     distanceKm: Math.round(distanceKm * 10) / 10,
     stopCount,
-    lineSummary,
-    fareSource: apiCost > 0 ? 'api' : 'estimated',
+    lineSummary: Array.from(new Set(lines.map((l) => l.name))).join(' → 换乘 '),
+    fareSource: useApiCost && apiCost > 0 ? 'api' : 'estimated',
+    busCount,
+    busDistanceKm: Math.round((busDistanceM / 1000) * 10) / 10,
+    busCost: Math.round(busCount * BUS_FARE * 10) / 10,
   };
+}
+
+/**
+ * 把公共交通方案展开成逐段行程，用于卡片内的时间轴详情。
+ * startIndex 为上车段下标；startIndex=0 时会把起点步行也保留。
+ * skipLeadingWalk=true 用于打车接驳方案：上车段自带的「走到站」由打车替代，不再展示。
+ */
+export function buildItinerary(
+  transit: AmapTransit,
+  startIndex: number,
+  opts: { skipLeadingWalk?: boolean } = {},
+): ItineraryLeg[] {
+  const segments = transit.segments || [];
+  const legs: ItineraryLeg[] = [];
+
+  segments.forEach((seg, idx) => {
+    if (idx < startIndex) return;
+
+    const isBoarding = idx === startIndex;
+    const includeWalk =
+      !(opts.skipLeadingWalk && isBoarding) && (idx > startIndex || startIndex === 0);
+    const walking = getWalking(seg);
+    if (walking && includeWalk) {
+      const distanceM = Number(walking.distance) || 0;
+      if (distanceM > 20) {
+        legs.push({
+          kind: 'walk',
+          title: '步行',
+          from: '',
+          to: '',
+          distanceKm: Math.round((distanceM / 1000) * 10) / 10,
+          durationMin: Math.max(1, Math.round((Number(walking.duration) || 0) / 60)),
+        });
+      }
+    }
+
+    const line = segmentLine(seg);
+    if (!line) return;
+    const metro = isMetroLine(line);
+    legs.push({
+      kind: metro ? 'metro' : 'bus',
+      title: line.name,
+      from: line.departure_stop.name,
+      to: line.arrival_stop.name,
+      distanceKm: Math.round(((Number(line.distance) || 0) / 1000) * 10) / 10,
+      durationMin: Math.max(1, Math.round((Number(line.duration) || 0) / 60)),
+      stopCount: (Number(line.via_num) || 0) + 1,
+      cost: metro ? undefined : BUS_FARE,
+    });
+  });
+
+  return legs;
 }
 
 /** 驾车路径：取第一条推荐路径的里程与时长 */

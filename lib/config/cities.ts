@@ -133,3 +133,36 @@ export const MIN_STATION_GAP_KM = 2;
 
 /** 打车接驳的里程上限，超过则不把换乘站作为候选 */
 export const MAX_TAXI_KM = 12;
+
+/** 换乘次数「不限」的哨兵值 */
+export const TRANSFER_UNLIMITED = 99;
+
+/** 步行上限「不限」的哨兵值 */
+export const WALK_UNLIMITED = 0;
+
+/** 公交单次票价（元），接口未返回票价时兜底 */
+export const BUS_FARE = 2;
+
+/** 步行速度（米/分钟），用于估算步行耗时 */
+export const WALK_SPEED_M_PER_MIN = 75;
+
+/** 地铁进站安检 + 走到站台的固定时间 */
+export const STATION_ENTRY_MIN = 2;
+
+/** 地铁平均候车时间（分钟），按发车间隔取中位数 */
+export const METRO_WAIT_MIN = 4;
+
+/** 步行接驳的可行性上限（米），超过则建议打车 */
+export const MAX_WALK_TO_STATION_M = 2500;
+
+/** 「不打车」方案里可接受的步行距离上限（米），超过不参与推荐 */
+export const MAX_WALK_PLAN_M = 1600;
+
+/** 默认约束：不限换乘、只坐地铁、不限步行、打车随意、不限预算 */
+export const DEFAULT_CONSTRAINTS: import('@/lib/types').PlanConstraints = {
+  maxTransfers: TRANSFER_UNLIMITED,
+  allowBus: false,
+  maxWalkM: WALK_UNLIMITED,
+  taxiStrategy: 'any',
+  maxBudget: null,
+};

@@ -3,6 +3,23 @@ export type Preference = 'time' | 'money' | 'balance';
 /** 出行方式偏好：优先公共交通（打车+地铁） / 直接打车 */
 export type TravelMode = 'transit' | 'taxi';
 
+/** 打车策略：不打车 / 只打一段 / 都可以 */
+export type TaxiStrategy = 'none' | 'one' | 'any';
+
+/** 用户可自定义的行程约束 */
+export interface PlanConstraints {
+  /** 最多换乘次数，99 表示不限 */
+  maxTransfers: number;
+  /** 是否允许公交（false = 只坐地铁） */
+  allowBus: boolean;
+  /** 步行上限（米），0 表示不限 */
+  maxWalkM: number;
+  /** 打车策略 */
+  taxiStrategy: TaxiStrategy;
+  /** 预算上限（元），null 表示不限 */
+  maxBudget: number | null;
+}
+
 export interface GeoPoint {
   name: string;
   lng: number;
@@ -35,7 +52,7 @@ export interface MetroStop {
   isTransfer: boolean;
 }
 
-/** 一段地铁行程（从某个接驳站上车到终点） */
+/** 一段公共交通行程（从某个接驳站上车到终点，可含公交） */
 export interface MetroLeg {
   durationMin: number;
   cost: number;
@@ -44,10 +61,16 @@ export interface MetroLeg {
   distanceKm: number;
   /** 乘坐站数 */
   stopCount: number;
-  /** 线路描述，如「地铁1号线 → 换乘地铁2号线」 */
+  /** 线路描述，如「地铁1号线 → 换乘 214路」 */
   lineSummary: string;
   /** 数据来源：接口返回 or 里程估算 */
   fareSource: 'api' | 'estimated';
+  /** 公交段数量 */
+  busCount: number;
+  /** 公交段里程 */
+  busDistanceKm: number;
+  /** 公交票价合计 */
+  busCost: number;
 }
 
 /** 打车接驳段 */
@@ -63,13 +86,42 @@ export interface RideSegment {
   note?: string;
 }
 
+/** 行程中的一段，用于详情页时间轴 */
+export type LegKind = 'walk' | 'taxi' | 'bus' | 'metro';
+
+export interface ItineraryLeg {
+  kind: LegKind;
+  title: string;
+  from: string;
+  to: string;
+  distanceKm?: number;
+  durationMin: number;
+  stopCount?: number;
+  cost?: number;
+}
+
+/** 方案角标 */
+export type PlanBadge = 'fastest' | 'cheapest' | 'best';
+
+/** 单个候选接驳站 */
+export interface TransitCandidate {
+  key: 'A' | 'B' | 'WALK';
+  station: MetroStop;
+  /** 打车接驳段；null 表示步行接驳（不打车） */
+  ride: RideSegment | null;
+  /** 起点到站的步行距离（打车方案为 0） */
+  walkToStationM: number;
+  metro: MetroLeg;
+  itinerary: ItineraryLeg[];
+}
+
 /** 单个方案 */
 export interface Plan {
   id: string;
-  /** 方案 A / 方案 B / 全程打车 */
+  /** 方案 A / 方案 B / 步行接驳 / 全程打车 */
   label: string;
-  /** combined = 打车接驳 + 地铁；taxi = 全程打车 */
-  kind: 'combined' | 'taxi';
+  /** combined = 打车接驳 + 公共交通；walk = 步行接驳；taxi = 全程打车 */
+  kind: 'combined' | 'walk' | 'taxi';
   station: MetroStop;
   ride: RideSegment;
   metro: MetroLeg;
@@ -78,6 +130,12 @@ export interface Plan {
   totalDistanceKm: number;
   transferCount: number;
   walkingM: number;
+  /** 起点到接驳站的步行距离（打车方案为 0） */
+  walkToStationM: number;
+  /** 角标：用时最短 / 金额最少 / 综合最优 */
+  badges: PlanBadge[];
+  /** 详细行程 */
+  itinerary: ItineraryLeg[];
   /** 归一化加权得分，越低越优 */
   score: number;
   feasible: boolean;
@@ -104,14 +162,8 @@ export interface RouteAnalysis {
   hasMetro: boolean;
   metroStops: MetroStop[];
   transferCount: number;
-  /** A 站上车的完整地铁行程 */
-  metroFromA: MetroLeg;
-  candidateA: MetroStop | null;
-  candidateB: MetroStop | null;
-  rideA: RideSegment | null;
-  rideB: RideSegment | null;
-  /** B 站上车的剩余地铁行程 */
-  metroFromB: MetroLeg | null;
+  /** 候选接驳站（含打车接驳与步行接驳） */
+  candidates: TransitCandidate[];
   /** 起点直达终点的全程打车段（作为参考基线） */
   directRide: RideSegment | null;
   /** 供前端展示的路线概览 */
@@ -127,6 +179,7 @@ export interface PlanResult {
   origin: GeoPoint;
   destination: GeoPoint;
   preference: Preference;
+  constraints: PlanConstraints;
   hasMetro: boolean;
   routeSummary: string;
   metroStops: MetroStop[];
@@ -140,6 +193,8 @@ export interface PlanResult {
   recommendation: Recommendation | null;
   notice?: string;
   warning?: string;
+  /** 条件过严、部分条件被放宽时的提示 */
+  constraintNotice?: string;
   disclaimers: string[];
 }
 

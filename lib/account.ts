@@ -1,4 +1,4 @@
-import type { GeoPoint, Preference, TravelMode } from '@/lib/types';
+import type { GeoPoint, PlanConstraints, Preference, TravelMode } from '@/lib/types';
 
 export interface Account {
   username: string;
@@ -16,6 +16,8 @@ export interface HistoryItem {
   preference: Preference;
   travelMode: TravelMode;
   passengers: number;
+  /** 查询时的行程条件，回放时一并恢复 */
+  constraints?: PlanConstraints;
   totalCost: number | null;
   totalTimeMin: number | null;
   bestLabel: string | null;

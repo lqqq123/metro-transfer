@@ -1,6 +1,13 @@
 import { shenyang } from '@/lib/config/cities';
 import { buildRideSegment } from '@/lib/fare/taxiFare';
-import type { GeoPoint, MetroLeg, MetroStop, RouteAnalysis, TravelMode } from '@/lib/types';
+import type {
+  GeoPoint,
+  ItineraryLeg,
+  MetroLeg,
+  MetroStop,
+  RouteAnalysis,
+  TravelMode,
+} from '@/lib/types';
 
 /** 演示用站点序列（沈阳地铁 1 号线 → 青年大街换乘 2 号线 → 沈阳北站方向） */
 const MOCK_STATIONS: Omit<MetroStop, 'order' | 'isTransfer'>[] = [
@@ -19,7 +26,7 @@ const MOCK_STATIONS: Omit<MetroStop, 'order' | 'isTransfer'>[] = [
   { name: '沈阳北站', lng: 123.4371, lat: 41.8221, lines: ['地铁2号线'] },
 ];
 
-function mockMetroFromA(): MetroLeg {
+function metroFromA(): MetroLeg {
   return {
     durationMin: 38,
     cost: 4,
@@ -29,10 +36,13 @@ function mockMetroFromA(): MetroLeg {
     stopCount: 13,
     lineSummary: '地铁1号线 → 换乘 地铁2号线',
     fareSource: 'estimated',
+    busCount: 0,
+    busDistanceKm: 0,
+    busCost: 0,
   };
 }
 
-function mockMetroFromB(): MetroLeg {
+function metroFromB(): MetroLeg {
   return {
     durationMin: 13,
     cost: 2,
@@ -42,7 +52,26 @@ function mockMetroFromB(): MetroLeg {
     stopCount: 4,
     lineSummary: '地铁2号线',
     fareSource: 'estimated',
+    busCount: 0,
+    busDistanceKm: 0,
+    busCost: 0,
   };
+}
+
+function itineraryFromA(): ItineraryLeg[] {
+  return [
+    { kind: 'metro', title: '地铁1号线', from: '开发大道站', to: '青年大街站', distanceKm: 9.1, durationMin: 24, stopCount: 9, cost: 4 },
+    { kind: 'walk', title: '站内换乘', from: '', to: '', distanceKm: 0.2, durationMin: 4 },
+    { kind: 'metro', title: '地铁2号线', from: '青年大街站', to: '沈阳北站', distanceKm: 4.1, durationMin: 10, stopCount: 4 },
+    { kind: 'walk', title: '出站步行', from: '', to: '', distanceKm: 0.3, durationMin: 4 },
+  ];
+}
+
+function itineraryFromB(): ItineraryLeg[] {
+  return [
+    { kind: 'metro', title: '地铁2号线', from: '青年大街站', to: '沈阳北站', distanceKm: 4.1, durationMin: 10, stopCount: 4, cost: 2 },
+    { kind: 'walk', title: '出站步行', from: '', to: '', distanceKm: 0.2, durationMin: 3 },
+  ];
 }
 
 /**
@@ -66,21 +95,7 @@ export function buildMockAnalysis(
       hasMetro: false,
       metroStops: [],
       transferCount: 0,
-      metroFromA: {
-        durationMin: 0,
-        cost: 0,
-        transferCount: 0,
-        walkingM: 0,
-        distanceKm: 0,
-        stopCount: 0,
-        lineSummary: '',
-        fareSource: 'estimated',
-      },
-      candidateA: null,
-      candidateB: null,
-      rideA: null,
-      rideB: null,
-      metroFromB: null,
+      candidates: [],
       directRide,
       routeSummary: '',
       warning: '当前未配置高德 Key，展示的是内置演示数据，数字不代表真实路线。',
@@ -93,6 +108,9 @@ export function buildMockAnalysis(
     isTransfer: s.lines.length > 1,
   }));
 
+  const rideA = buildRideSegment(3.4, 11, shenyang);
+  const rideB = buildRideSegment(9.8, 22, shenyang);
+
   return {
     mode: 'mock',
     travelMode,
@@ -102,14 +120,43 @@ export function buildMockAnalysis(
     hasMetro: true,
     metroStops: stops,
     transferCount: 1,
-    metroFromA: mockMetroFromA(),
-    candidateA: stops[0],
-    candidateB: stops[9],
-    rideA: buildRideSegment(3.4, 11, shenyang),
-    rideB: buildRideSegment(9.8, 22, shenyang),
-    metroFromB: mockMetroFromB(),
+    candidates: [
+      {
+        key: 'A',
+        station: stops[0],
+        ride: rideA,
+        walkToStationM: 0,
+        metro: metroFromA(),
+        itinerary: [
+          { kind: 'taxi', title: '打车', from: origin.name, to: stops[0].name, distanceKm: 3.4, durationMin: 16, cost: rideA.fare },
+          ...itineraryFromA(),
+        ],
+      },
+      {
+        key: 'B',
+        station: stops[9],
+        ride: rideB,
+        walkToStationM: 0,
+        metro: metroFromB(),
+        itinerary: [
+          { kind: 'taxi', title: '打车', from: origin.name, to: stops[9].name, distanceKm: 9.8, durationMin: 27, cost: rideB.fare },
+          ...itineraryFromB(),
+        ],
+      },
+      {
+        key: 'WALK',
+        station: stops[0],
+        ride: null,
+        walkToStationM: 1200,
+        metro: metroFromA(),
+        itinerary: [
+          { kind: 'walk', title: '步行到站', from: origin.name, to: stops[0].name, distanceKm: 1.2, durationMin: 16 },
+          ...itineraryFromA(),
+        ],
+      },
+    ],
     directRide,
-    routeSummary: '地铁1号线 → 换乘 地铁2号线，共 13 站',
+    routeSummary: '地铁1号线 → 换乘 地铁2号线，共 13 站，换乘 1 次',
     warning: '当前未配置高德 Key，展示的是内置演示数据，数字不代表真实路线。',
   };
 }

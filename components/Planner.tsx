@@ -1,6 +1,6 @@
 'use client';
 
-import { useMemo, useRef, useState } from 'react';
+import { useMemo, useRef, useState, type ReactNode } from 'react';
 import PoiInput from '@/components/PoiInput';
 import ResultView from '@/components/ResultView';
 import HistoryPanel from '@/components/HistoryPanel';
@@ -8,7 +8,16 @@ import { MOCK_DESTINATION, MOCK_ORIGIN } from '@/lib/mock/shenyang';
 import { recommendPlan, scorePlans } from '@/lib/plan/recommend';
 import { addHistory, MAX_PASSENGERS, type HistoryItem } from '@/lib/account';
 import { track } from '@/lib/analytics';
-import type { GeoPoint, Plan, PlanResult, Preference, TravelMode } from '@/lib/types';
+import { DEFAULT_CONSTRAINTS, TRANSFER_UNLIMITED } from '@/lib/config/cities';
+import type {
+  GeoPoint,
+  Plan,
+  PlanConstraints,
+  PlanResult,
+  Preference,
+  TaxiStrategy,
+  TravelMode,
+} from '@/lib/types';
 
 const LOADING_STEPS = ['正在解析地铁路线…', '正在估算打车接驳段…', '正在汇总对比方案…'];
 
@@ -23,12 +32,56 @@ const PREF_OPTIONS: { value: Preference; label: string; hint: string }[] = [
   { value: 'balance', label: '均衡', hint: '时间 + 花费' },
 ];
 
+const TRANSFER_OPTIONS: { value: number; label: string }[] = [
+  { value: 0, label: '0 次' },
+  { value: 1, label: '1 次' },
+  { value: TRANSFER_UNLIMITED, label: '不限' },
+];
+
+const WALK_OPTIONS: { value: number; label: string }[] = [
+  { value: 500, label: '≤500m' },
+  { value: 1000, label: '≤1000m' },
+  { value: 0, label: '不限' },
+];
+
+const TAXI_OPTIONS: { value: TaxiStrategy; label: string }[] = [
+  { value: 'none', label: '不打车' },
+  { value: 'one', label: '只打一段' },
+  { value: 'any', label: '都可以' },
+];
+
+function Chip({
+  active,
+  children,
+  onClick,
+}: {
+  active: boolean;
+  children: ReactNode;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={[
+        'flex-1 rounded-xl px-1.5 py-1.5 text-center text-[11px] transition active:scale-[.98]',
+        active
+          ? 'bg-white text-brand-600 font-medium shadow-sm ring-1 ring-brand-200'
+          : 'bg-white/60 text-ink-500',
+      ].join(' ')}
+    >
+      {children}
+    </button>
+  );
+}
+
 export default function Planner() {
   const [origin, setOrigin] = useState<GeoPoint | null>(null);
   const [destination, setDestination] = useState<GeoPoint | null>(null);
   const [preference, setPreference] = useState<Preference>('balance');
   const [travelMode, setTravelMode] = useState<TravelMode>('transit');
   const [passengers, setPassengers] = useState(1);
+  const [constraints, setConstraints] = useState<PlanConstraints>(DEFAULT_CONSTRAINTS);
   const [loading, setLoading] = useState(false);
   const [stepIndex, setStepIndex] = useState(0);
   const [error, setError] = useState('');
@@ -61,12 +114,18 @@ export default function Planner() {
     track('preference_change', { preference: p });
   };
 
+  const updateConstraints = (patch: Partial<PlanConstraints>, field: string) => {
+    setConstraints((prev) => ({ ...prev, ...patch }));
+    track('constraints_change', { field });
+  };
+
   const runPlan = async (
     o: GeoPoint | null,
     d: GeoPoint | null,
     pref: Preference,
     mode: TravelMode,
     pax: number,
+    limits: PlanConstraints,
     source: 'form' | 'history' = 'form',
   ) => {
     if (!o || !d) {
@@ -103,6 +162,7 @@ export default function Planner() {
           preference: pref,
           travelMode: mode,
           passengers: pax,
+          constraints: limits,
         }),
       });
       const json = await res.json();
@@ -130,6 +190,7 @@ export default function Planner() {
           preference: pref,
           travelMode: mode,
           passengers: pax,
+          constraints: limits,
           totalCost: best ? best.totalCost : null,
           totalTimeMin: best ? Math.round(best.totalTimeMin) : null,
           bestLabel: best ? (best.kind === 'taxi' ? '全程打车' : best.label) : null,
@@ -147,7 +208,8 @@ export default function Planner() {
     }
   };
 
-  const submit = () => runPlan(origin, destination, preference, travelMode, passengers);
+  const submit = () =>
+    runPlan(origin, destination, preference, travelMode, passengers, constraints);
 
   const applyHistory = (item: HistoryItem) => {
     setOrigin(item.origin);
@@ -155,8 +217,19 @@ export default function Planner() {
     setPreference(item.preference);
     setTravelMode(item.travelMode);
     setPassengers(item.passengers);
+    const limits = item.constraints ?? DEFAULT_CONSTRAINTS;
+    setConstraints(limits);
+    setHistoryOpen(false);
     track('history_replay', { mode: item.travelMode, passengers: item.passengers });
-    runPlan(item.origin, item.destination, item.preference, item.travelMode, item.passengers, 'history');
+    runPlan(
+      item.origin,
+      item.destination,
+      item.preference,
+      item.travelMode,
+      item.passengers,
+      limits,
+      'history',
+    );
   };
 
   return (
@@ -265,6 +338,103 @@ export default function Planner() {
           <p className="mt-4 rounded-2xl bg-ink-100/70 px-3.5 py-2.5 text-[11px] leading-relaxed text-ink-500">
             只计算全程驾车的时间、里程和预估车费，不再比较地铁接驳点。
           </p>
+        )}
+
+        {travelMode === 'transit' && (
+          <div className="mt-4 rounded-2xl border border-ink-300/40 bg-white p-3">
+            <div className="flex items-center justify-between">
+              <div className="text-[12px] font-semibold text-ink-700">行程条件</div>
+              <span className="text-[10px] text-ink-400">按你的习惯筛选</span>
+            </div>
+
+            <div className="mt-2.5 space-y-2">
+              <div className="flex items-center gap-2">
+                <span className="w-14 shrink-0 text-[11px] text-ink-500">最多换乘</span>
+                <div className="flex flex-1 gap-1 rounded-xl bg-ink-100/70 p-1">
+                  {TRANSFER_OPTIONS.map((opt) => (
+                    <Chip
+                      key={opt.label}
+                      active={constraints.maxTransfers === opt.value}
+                      onClick={() => updateConstraints({ maxTransfers: opt.value }, 'maxTransfers')}
+                    >
+                      {opt.label}
+                    </Chip>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <span className="w-14 shrink-0 text-[11px] text-ink-500">公交</span>
+                <div className="flex flex-1 gap-1 rounded-xl bg-ink-100/70 p-1">
+                  <Chip
+                    active={!constraints.allowBus}
+                    onClick={() => updateConstraints({ allowBus: false }, 'allowBus')}
+                  >
+                    只坐地铁
+                  </Chip>
+                  <Chip
+                    active={constraints.allowBus}
+                    onClick={() => updateConstraints({ allowBus: true }, 'allowBus')}
+                  >
+                    可坐公交
+                  </Chip>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <span className="w-14 shrink-0 text-[11px] text-ink-500">步行上限</span>
+                <div className="flex flex-1 gap-1 rounded-xl bg-ink-100/70 p-1">
+                  {WALK_OPTIONS.map((opt) => (
+                    <Chip
+                      key={opt.label}
+                      active={constraints.maxWalkM === opt.value}
+                      onClick={() => updateConstraints({ maxWalkM: opt.value }, 'maxWalkM')}
+                    >
+                      {opt.label}
+                    </Chip>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <span className="w-14 shrink-0 text-[11px] text-ink-500">打车</span>
+                <div className="flex flex-1 gap-1 rounded-xl bg-ink-100/70 p-1">
+                  {TAXI_OPTIONS.map((opt) => (
+                    <Chip
+                      key={opt.value}
+                      active={constraints.taxiStrategy === opt.value}
+                      onClick={() => updateConstraints({ taxiStrategy: opt.value }, 'taxiStrategy')}
+                    >
+                      {opt.label}
+                    </Chip>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <span className="w-14 shrink-0 text-[11px] text-ink-500">预算上限</span>
+                <div className="flex flex-1 items-center gap-1.5 rounded-xl bg-ink-100/70 px-2.5 py-1.5">
+                  <span className="text-[11px] text-ink-500">¥</span>
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    min={0}
+                    placeholder="不限"
+                    value={constraints.maxBudget ?? ''}
+                    onChange={(e) => {
+                      const raw = e.target.value.trim();
+                      updateConstraints(
+                        { maxBudget: raw === '' ? null : Math.max(0, Number(raw) || 0) },
+                        'maxBudget',
+                      );
+                    }}
+                    className="tabular w-full bg-transparent text-[12px] text-ink-900 outline-none placeholder:text-ink-300"
+                  />
+                  <span className="shrink-0 text-[10px] text-ink-400">元</span>
+                </div>
+              </div>
+            </div>
+          </div>
         )}
 
         <div className="mt-4 flex items-center justify-between gap-3 rounded-2xl bg-ink-100/70 px-3.5 py-2.5">
